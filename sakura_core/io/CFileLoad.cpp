@@ -167,7 +167,7 @@ ECodeType CFileLoad::FileOpen( LPCWSTR pFileName, bool bBigFile, ECodeType CharC
 		nullptr						// テンプレートファイルのハンドル
 	);
 	if( hFile == INVALID_HANDLE_VALUE ){
-		throw CError_FileOpen( ::GetLastError() );
+		throw CError_FileOpen();
 	}
 	m_hFile = hFile;
 
@@ -177,7 +177,7 @@ ECodeType CFileLoad::FileOpen( LPCWSTR pFileName, bool bBigFile, ECodeType CharC
 		DWORD lastError = ::GetLastError();
 		if( NO_ERROR != lastError ){
 			FileClose();
-			throw CError_FileOpen( lastError );
+			throw CError_FileOpen();
 		}
 	}
 	if (!CFileLoad::IsLoadableSize(fileSize.QuadPart, bBigFile)) {
@@ -195,9 +195,8 @@ ECodeType CFileLoad::FileOpen( LPCWSTR pFileName, bool bBigFile, ECodeType CharC
 			m_pReadBufTop = (const char*)MapViewOfFile( m_hFileMapping, FILE_MAP_READ, 0, 0, 0 );
 		}
 		if( m_pReadBufTop == nullptr ){
-			const DWORD dwError = ::GetLastError();	// FileClose() で上書きされる前に取る
 			FileClose();
-			throw CError_FileOpen( dwError );
+			throw CError_FileOpen();
 		}
 	}
 
