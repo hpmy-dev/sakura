@@ -402,7 +402,7 @@ TEST_F(GrepCommandLineTest, InvalidFileKeys)
 	EXPECT_THAT(Grep(L"HIT", LR"(C:\x\*.txt)", L"X"), Eq(0u));
 }
 
-//! 開けないファイルはメッセージを結果に出して続ける
+//! 開けないファイルはメッセージを結果に出して続ける。メッセージには開けなかった理由(共有違反)を付ける
 TEST_F(GrepCommandLineTest, FileOpenError)
 {
 	AddBasicFiles();
@@ -411,7 +411,43 @@ TEST_F(GrepCommandLineTest, FileOpenError)
 	ASSERT_THAT(hLocked, Ne(INVALID_HANDLE_VALUE));
 	EXPECT_THAT(Grep(L"HIT", L"*.txt", L"XS"), Eq(1u));
 	::CloseHandle(hLocked);
-	EXPECT_THAT(Contains(GetDocumentText(), ResourcePrefix(STR_GREP_ERR_FILEOPEN)), IsTrue());
+	const auto prefix = ResourcePrefix(STR_GREP_ERR_FILEOPEN);
+	EXPECT_THAT(Contains(GetDocumentText(), prefix), IsTrue());
+	// 文言の「%s」から後ろ(ファイル名・理由・改行)が、共有違反で開けなかったときの行と同じ
+	const auto expected = grep::FormatFileOpenError(L"a.txt", ERROR_SHARING_VIOLATION).substr(prefix.length());
+	EXPECT_THAT(Contains(GetDocumentText(), L"\\" + expected), IsTrue());
+}
+
+/*!
+	「ファイルを開けなかった」行は、理由が取れたら、文言の末尾の改行の前に空白を挟んで Windows のメッセージを付ける
+
+	メッセージの文は OS の言語で決まるので、文そのものは比べない。
+	理由が取れないとき(0、メッセージの無いコード)は、理由を付けない(今までと同じ行)。
+*/
+TEST_F(GrepCommandLineTest, FileOpenErrorLine)
+{
+	const std::wstring path = LR"(C:\x\a.txt)";
+	std::wstring plain = LS(STR_GREP_ERR_FILEOPEN);
+	plain.replace(plain.find(L"%s"), 2, path);
+	ASSERT_THAT(plain, ::testing::EndsWith(L"\r\n"));
+	const std::wstring head = plain.substr(0, plain.length() - 2) + L" ";
+
+	EXPECT_THAT(grep::FormatFileOpenError(path.c_str(), 0), StrEq(plain));
+	EXPECT_THAT(grep::FormatFileOpenError(path.c_str(), 0x2000FFFFu), StrEq(plain));	// システムにメッセージの無いコード
+
+	for (const DWORD dwError : { DWORD(ERROR_FILE_NOT_FOUND), DWORD(ERROR_ACCESS_DENIED), DWORD(ERROR_SHARING_VIOLATION), DWORD(ERROR_TIMEOUT) }) {
+		SCOPED_TRACE(dwError);
+		const std::wstring line = grep::FormatFileOpenError(path.c_str(), dwError);
+		ASSERT_THAT(line, StartsWith(head));
+		ASSERT_THAT(line, ::testing::EndsWith(L"\r\n"));
+		// 理由は 1 行で、前後に空白や改行が残らない
+		const std::wstring reason = line.substr(head.length(), line.length() - head.length() - 2);
+		EXPECT_THAT(reason, ::testing::Not(IsEmpty()));
+		EXPECT_THAT(reason.find_first_of(L"\r\n"), Eq(std::wstring::npos));
+		EXPECT_THAT(reason, ::testing::Not(::testing::EndsWith(L" ")));
+	}
+	// 理由が違えば、付く文も違う
+	EXPECT_THAT(grep::FormatFileOpenError(path.c_str(), ERROR_FILE_NOT_FOUND), StrNe(grep::FormatFileOpenError(path.c_str(), ERROR_ACCESS_DENIED)));
 }
 
 //! X が無いと、カレントディレクトリが検索したフォルダーに移る
