@@ -1403,18 +1403,21 @@ struct TabBarInitializationTest : public ::testing::Test, public EditorTestSuite
 	using WindowDcHolder = cxx::ResourceHolder<&::ReleaseDC>;
 
 	/*!
-	 * 親の描画処理に入る時点のタブ描画順と、選択タブの描画領域を記録する
+	 * 全体を再描画したときに親へ通知されたタブと、選択タブより後に通知されたタブの描画範囲を記録する
 	 */
 	struct TabDrawItemProbe {
 		HWND tab;
 		HWND parent;
 		UINT selected;
+		RECT selectedRect;
 		std::vector<UINT> drawnItems;
-		bool selectedVisible = false;
+		bool selectedNotified = false;
+		bool laterTabsDrawable = true;
+		bool selectedDrawableFromLaterTabs = false;
 		bool attached = false;
 
-		TabDrawItemProbe(HWND hwndTab, UINT selectedIndex)
-			: tab(hwndTab), parent(::GetParent(hwndTab)), selected(selectedIndex)
+		TabDrawItemProbe(HWND hwndTab, UINT selectedIndex, const RECT& selectedItemRect)
+			: tab(hwndTab), parent(::GetParent(hwndTab)), selected(selectedIndex), selectedRect(selectedItemRect)
 		{
 			drawnItems.reserve(TabCtrl_GetItemCount(tab));
 		}
@@ -1441,7 +1444,7 @@ struct TabBarInitializationTest : public ::testing::Test, public EditorTestSuite
 		}
 
 		/*!
-		 * 対象タブの描画通知だけを記録し、元の親描画処理へ引き渡す
+		 * 対象タブの描画通知と、親の描画処理に入る時点の描画範囲を記録し、元の親描画処理へ引き渡す
 		 */
 		static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam,
 			UINT_PTR, DWORD_PTR reference)
@@ -1452,7 +1455,13 @@ struct TabBarInitializationTest : public ::testing::Test, public EditorTestSuite
 				if (item.CtlType == ODT_TAB && item.hwndItem == probe.tab) {
 					probe.drawnItems.push_back(item.itemID);
 					if (item.itemID == probe.selected) {
-						probe.selectedVisible = ::RectVisible(item.hDC, &item.rcItem) != FALSE;
+						probe.selectedNotified = true;
+					} else if (probe.selectedNotified) {
+						// 自分の矩形には描けて、描画済みの選択タブの矩形には描けないことを区別して記録する
+						probe.laterTabsDrawable = probe.laterTabsDrawable
+							&& ::RectVisible(item.hDC, &item.rcItem) != FALSE;
+						probe.selectedDrawableFromLaterTabs = probe.selectedDrawableFromLaterTabs
+							|| ::RectVisible(item.hDC, &probe.selectedRect) != FALSE;
 					}
 				}
 			}
@@ -1609,40 +1618,142 @@ struct TabBarInitializationTest : public ::testing::Test, public EditorTestSuite
 	}
 
 	/*!
-	 * 閉じるボタンありの描画で、選択タブに描けることと最後に描かれることを確認する
+	 * 閉じるボタンありの描画を確認する3つのタブと、選択した中央タブで画素を読む位置
 	 */
-	void ExpectOwnerDrawPainting(bool darkMode) const
-	{
-		GetDllShareData().m_Common.m_sTabBar.m_bDispTabClose = DISPTABCLOSE_ALLWAYS;
-		ApplySettings(true, darkMode);
-		const auto tab = FindTabControl();
-		ASSERT_THAT(tab, NotNull());
-		ASSERT_TRUE(::IsWindowVisible(tab));
-		ASSERT_NE(::GetWindowLongPtrW(tab, GWL_STYLE) & TCS_OWNERDRAWFIXED, 0);
-		ASSERT_EQ(TabCtrl_GetItemCount(tab), 1);
+	struct OwnerDrawTabs {
+		static constexpr int CenterTab = 1;
 
-		// 選択タブの前後との描画順を確認するため、所有するコントロールに検証用の項目を追加する
-		wchar_t label[] = L"tab";
+		HWND tab = nullptr;
+		RECT center{};	//!< 選択した中央タブ
+		RECT name{};	//!< 中央タブのうち、タブ名を描く左半分
+	};
+
+	/*!
+	 * タブの指定した領域の画素を読み取る
+	 */
+	static void ReadPixels(HWND tab, const RECT& area, std::vector<COLORREF>& pixels)
+	{
+		WindowDcHolder dc(tab);
+		dc = ::GetDC(tab);
+		ASSERT_THAT(dc.get(), NotNull());
+		ASSERT_LT(area.left, area.right);
+		ASSERT_LT(area.top, area.bottom);
+		pixels.clear();
+		for (int y = area.top; y < area.bottom; ++y) {
+			for (int x = area.left; x < area.right; ++x) {
+				const auto color = ::GetPixel(dc.get(), x, y);
+				ASSERT_NE(color, CLR_INVALID);
+				pixels.push_back(color);
+			}
+		}
+	}
+
+	/*!
+	 * タブ全体を再描画する
+	 */
+	static void Repaint(HWND tab)
+	{
+		ASSERT_TRUE(::RedrawWindow(tab, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW));
+	}
+
+	/*!
+	 * 閉じるボタンありのタブを3つにして中央を選び、画素を読む位置を求める
+	 */
+	void PrepareOwnerDrawTabs(bool darkMode, OwnerDrawTabs& tabs) const
+	{
+		// タブ名を変えてもタブ幅が変わらないよう、等幅のタブにする
+		auto& settings = GetDllShareData().m_Common.m_sTabBar;
+		settings.m_bSameTabWidth = TRUE;
+		settings.m_bDispTabClose = DISPTABCLOSE_ALLWAYS;
+		ApplySettings(true, darkMode);
+		tabs.tab = FindTabControl();
+		ASSERT_THAT(tabs.tab, NotNull());
+		ASSERT_TRUE(::IsWindowVisible(tabs.tab));
+		ASSERT_NE(::GetWindowLongPtrW(tabs.tab, GWL_STYLE) & TCS_OWNERDRAWFIXED, 0);
+		ASSERT_EQ(TabCtrl_GetItemCount(tabs.tab), 1);
+
+		// 選択タブの左右に隣のタブを置くため、所有するコントロールに検証用の項目を追加する
+		wchar_t label[] = L"I";
 		TCITEMW item{};
 		item.mask = TCIF_TEXT;
 		item.pszText = label;
 		for (int index = 1; index < 3; ++index) {
-			ASSERT_EQ(TabCtrl_InsertItem(tab, index, &item), index);
+			ASSERT_EQ(TabCtrl_InsertItem(tabs.tab, index, &item), index);
 		}
 
-		// 先頭・中間・末尾を選び、全項目が1回ずつ描かれて選択項目が最後になることを確認する
+		// 短い名前が切り詰められない幅にしてから、中央を選ぶ
+		ASSERT_TRUE(TabCtrl_GetItemRect(tabs.tab, OwnerDrawTabs::CenterTab, &tabs.center));
+		const int height = tabs.center.bottom - tabs.center.top;
+		ASSERT_GE(height, 6);
+		TabCtrl_SetItemSize(tabs.tab, 5 * height, height);
+		TabCtrl_SetCurSel(tabs.tab, OwnerDrawTabs::CenterTab);
+		ASSERT_EQ(TabCtrl_GetCurSel(tabs.tab), OwnerDrawTabs::CenterTab);
+		ASSERT_TRUE(TabCtrl_GetItemRect(tabs.tab, OwnerDrawTabs::CenterTab, &tabs.center));
+
+		const auto& center = tabs.center;
+		tabs.name = { center.left + 2, center.top + 2, (center.left + center.right) / 2, center.bottom - 2 };
+		ASSERT_NO_FATAL_FAILURE(Repaint(tabs.tab));
+	}
+
+	/*!
+	 * 選択タブの名前を設定して指定範囲を再描画し、名前を描く領域の画素を読み取る
+	 *
+	 * @param [in] area 再描画する範囲。nullptr ならタブ全体
+	 */
+	static void PaintSelectedLabel(const OwnerDrawTabs& tabs, std::wstring label, const RECT* area, std::vector<COLORREF>& pixels)
+	{
+		TCITEMW item{};
+		item.mask = TCIF_TEXT;
+		item.pszText = label.data();
+		ASSERT_TRUE(TabCtrl_SetItem(tabs.tab, OwnerDrawTabs::CenterTab, &item));
+		// 名前の変更でコントロールが出した再描画の依頼を取り消し、指定した範囲だけを描かせる
+		ASSERT_TRUE(::ValidateRect(tabs.tab, nullptr));
+		ASSERT_TRUE(::RedrawWindow(tabs.tab, area, nullptr, RDW_INVALIDATE | RDW_UPDATENOW));
+		ASSERT_NO_FATAL_FAILURE(ReadPixels(tabs.tab, tabs.name, pixels));
+	}
+
+	/*!
+	 * 指定範囲の再描画で、選択タブの名前によって描かれる画素が変わることを確認する
+	 *
+	 * 選択タブが描かれないと、どの名前でも同じ画素になる。
+	 * 描画の前後を比べると、描けていた名前が消えた場合も「変化」になるため、名前の違う2回の結果を比べる。
+	 *
+	 * @param [in] area 再描画する範囲。nullptr ならタブ全体
+	 */
+	static void ExpectSelectedLabelPainted(const OwnerDrawTabs& tabs, const RECT* area)
+	{
+		std::vector<COLORREF> narrow, wide;
+		ASSERT_NO_FATAL_FAILURE(PaintSelectedLabel(tabs, L"I", area, narrow));
+		ASSERT_NO_FATAL_FAILURE(PaintSelectedLabel(tabs, L"W", area, wide));
+		EXPECT_NE(narrow, wide) << "Selected tab label was not painted"
+			<< (area ? " (selected tab only)" : " (whole tab bar)");
+	}
+
+	/*!
+	 * 先頭・中央・末尾の選択で、全タブが1回ずつ通知され、選択タブより後のタブが選択タブへ描けないことを確認する
+	 */
+	static void ExpectLaterTabsCannotDrawOverSelection(HWND tab)
+	{
+		const int original = TabCtrl_GetCurSel(tab);
 		for (int selected = 0; selected < 3; ++selected) {
 			SCOPED_TRACE(selected);
 			TabCtrl_SetCurSel(tab, selected);
 			ASSERT_EQ(TabCtrl_GetCurSel(tab), selected);
-			TabDrawItemProbe probe(tab, static_cast<UINT>(selected));
+			RECT selectedRect{};
+			ASSERT_TRUE(TabCtrl_GetItemRect(tab, selected, &selectedRect));
+			TabDrawItemProbe probe(tab, static_cast<UINT>(selected), selectedRect);
 			ASSERT_TRUE(probe.Attach());
-			ASSERT_TRUE(::RedrawWindow(tab, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW));
+			ASSERT_NO_FATAL_FAILURE(Repaint(tab));
+
+			// 通知の重複と欠落を検出する
 			EXPECT_THAT(probe.drawnItems, ::testing::UnorderedElementsAre(0u, 1u, 2u));
-			ASSERT_FALSE(probe.drawnItems.empty());
-			EXPECT_EQ(probe.drawnItems.back(), static_cast<UINT>(selected));
-			EXPECT_TRUE(probe.selectedVisible);
+			// 非選択タブは背景を自分の矩形より広く描くため、後から描くタブが選択タブの枠を上書きできないことを確認する
+			EXPECT_TRUE(probe.laterTabsDrawable) << "A tab notified after the selected tab cannot paint itself";
+			EXPECT_FALSE(probe.selectedDrawableFromLaterTabs) << "A tab notified after the selected tab can paint over it";
 		}
+		// 呼び出し元が選んでいたタブへ戻す
+		TabCtrl_SetCurSel(tab, original);
+		ASSERT_NO_FATAL_FAILURE(Repaint(tab));
 	}
 };
 
@@ -1706,19 +1817,29 @@ TEST_F(TabBarInitializationTest, LightTabKeepsLibraryPaintingAfterDarkModeSwitch
 }
 
 /*!
- * ライトの閉じるボタンありの描画で、選択タブの領域と描画順を維持する
+ * ライトの閉じるボタンありの描画で、選択タブが描かれ、後から描くタブに上書きされない
  */
-TEST_F(TabBarInitializationTest, LightOwnerDrawTabsKeepSelectionVisibleAndLast)
+TEST_F(TabBarInitializationTest, LightOwnerDrawTabsKeepSelectionPaintedAndProtected)
 {
-	ASSERT_NO_FATAL_FAILURE(ExpectOwnerDrawPainting(false));
+	OwnerDrawTabs tabs;
+	ASSERT_NO_FATAL_FAILURE(PrepareOwnerDrawTabs(false, tabs));
+	// タブ全体の再描画と、マウスを載せたときと同じ選択タブだけの再描画の両方で確認する
+	ASSERT_NO_FATAL_FAILURE(ExpectSelectedLabelPainted(tabs, nullptr));
+	ASSERT_NO_FATAL_FAILURE(ExpectSelectedLabelPainted(tabs, &tabs.center));
+	ASSERT_NO_FATAL_FAILURE(ExpectLaterTabsCannotDrawOverSelection(tabs.tab));
 }
 
 /*!
- * ダークの閉じるボタンありの描画で、選択タブの領域と描画順を維持する
+ * ダークの閉じるボタンありの描画で、選択タブが描かれ、後から描くタブに上書きされない
  */
-TEST_F(TabBarInitializationTest, DarkOwnerDrawTabsKeepSelectionVisibleAndLast)
+TEST_F(TabBarInitializationTest, DarkOwnerDrawTabsKeepSelectionPaintedAndProtected)
 {
-	ASSERT_NO_FATAL_FAILURE(ExpectOwnerDrawPainting(true));
+	OwnerDrawTabs tabs;
+	ASSERT_NO_FATAL_FAILURE(PrepareOwnerDrawTabs(true, tabs));
+	// タブ全体の再描画と、マウスを載せたときと同じ選択タブだけの再描画の両方で確認する
+	ASSERT_NO_FATAL_FAILURE(ExpectSelectedLabelPainted(tabs, nullptr));
+	ASSERT_NO_FATAL_FAILURE(ExpectSelectedLabelPainted(tabs, &tabs.center));
+	ASSERT_NO_FATAL_FAILURE(ExpectLaterTabsCannotDrawOverSelection(tabs.tab));
 }
 
 
@@ -1875,6 +1996,9 @@ struct EditWndTest : public ::testing::Test, public window::EditorTestSuite, pub
 
 		// ファイルを閉じたことにする
 		pcEditDoc->m_cDocFile.SetFilePath(L"");
+
+		// ファイルダイアログのモック値をクリアする
+		MockCDlgOpenFile::gm_Files.clear();
 
 		CDiffManager::resetInstance();
 
@@ -2358,6 +2482,30 @@ TEST_F(EditWndTest, Command_BEGIN_SELECT001)
 }
 
 /*!
+ * コマンド：Base64デコードして保存
+ */
+TEST_F(EditWndTest, Command_BASE64DECODE001)
+{
+	const auto& path = dummyPath;
+	MockCDlgOpenFile::gm_Files.emplace_back(path.native());
+
+	ResetText(L"c2FrdXJh");
+
+	ExecEditorCommand(F_SELECTALL);
+
+	ExecEditorCommand(F_BASE64DECODE);
+
+	EXPECT_TRUE(fexist(dummyPath));
+
+	auto input = std::ifstream{ dummyPath, std::ios::binary };
+	const auto actual = std::string{
+		std::istreambuf_iterator<char>{ input },
+		std::istreambuf_iterator<char>{}
+	};
+	EXPECT_THAT(actual, StrEq("sakura"));
+}
+
+/*!
  * コマンド：矩形範囲選択開始
  */
 TEST_F(EditWndTest, Command_BEGIN_BOXSELECT001)
@@ -2652,6 +2800,96 @@ TEST_F(EditWndTest, Command_CUT_LINE001)
 }
 
 /*!
+ * コマンド：カーソル前を削除（通常文字）
+ *
+ * 選択なし、キャレット前が通常文字
+ */
+TEST_F(EditWndTest, Command_DELETE_BACK001)
+{
+	ResetText(L"abc", CLogicPoint(2, 0));
+
+	ExecEditorCommand(F_DELETE_BACK);
+
+	EXPECT_THAT(GetAllText(), StrEq(L"ac"));
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(1, 0));
+}
+
+/*!
+ * コマンド：カーソル前を削除（改行）
+ *
+ * 選択なし、キャレット前が改行コード
+ */
+TEST_F(EditWndTest, Command_DELETE_BACK002)
+{
+	ResetText(L"abc\r\ndef", CLogicPoint(0, 1));
+
+	ExecEditorCommand(F_DELETE_BACK);
+
+	EXPECT_THAT(GetAllText(), StrEq(L"abcdef"));
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(3, 0));
+}
+
+/*!
+ * コマンド：カーソル前を削除（選択範囲を削除）
+ *
+ * 選択あり、通常選択
+ */
+TEST_F(EditWndTest, Command_DELETE_BACK003)
+{
+	ResetText(L"abc\r\ndef", CLogicPoint(3, 0));
+
+	CLayoutPoint ptSelectFrom;
+	GetLayoutMgr().LogicToLayout(
+		CLogicPoint(1, 0),
+		&ptSelectFrom
+	);
+	GetSelectionInfo().SetSelectArea( CLayoutRange(ptSelectFrom, GetCaret().GetCaretLayoutPos()) );	// 2009.07.25 ryoji
+
+	ExecEditorCommand(F_DELETE_BACK);
+
+	EXPECT_THAT(GetAllText(), StrEq(L"a\r\ndef"));
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(1, 0));
+}
+
+/*!
+ * コマンド：カーソル前を削除（選択範囲を削除）
+ *
+ * 選択あり、矩形選択1
+ */
+TEST_F(EditWndTest, Command_DELETE_BACK004)
+{
+	ResetText(L"abc\r\ndef", CLogicPoint(1, 0));
+
+	ExecEditorCommand(F_BEGIN_BOX);
+	ExecEditorCommand(F_DOWN_BOX);
+	ExecEditorCommand(F_RIGHT_BOX);
+
+	ExecEditorCommand(F_DELETE_BACK);
+
+	EXPECT_THAT(GetAllText(), StrEq(L"ac\r\ndf"));
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(1, 0));
+}
+
+/*!
+ * コマンド：カーソル前を削除（選択範囲を削除、インデントしない）
+ *
+ * 選択あり、矩形選択2
+ */
+TEST_F(EditWndTest, Command_DELETE_BACK005)
+{
+	ResetText(L"abc\r\n\r\ndef", CLogicPoint(1, 0));
+
+	ExecEditorCommand(F_BEGIN_BOX);
+	ExecEditorCommand(F_DOWN2_BOX);
+	ExecEditorCommand(F_RIGHT_BOX);
+
+	ExecEditorCommand(F_DELETE_BACK);
+
+	EXPECT_THAT(GetAllText(), StrEq(L"ac\r\n\r\ndf"));
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(1, 0));
+}
+
+/*!
  * コマンド：行削除(折り返し単位)
  */
 TEST_F(EditWndTest, Command_DELETE_LINE001)
@@ -2662,13 +2900,143 @@ TEST_F(EditWndTest, Command_DELETE_LINE001)
 }
 
 /*!
+ * コマンド：カーソル位置または選択エリアを削除（通常文字）
+ *
+ * 選択なし、キャレット位置に通常文字
+ */
+TEST_F(EditWndTest, Command_DELETE001)
+{
+	ResetText(L"abc", CLogicPoint(1, 0));
+
+	ExecEditorCommand(F_DELETE);
+
+	EXPECT_THAT(GetAllText(), StrEq(L"ac"));
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(1, 0));
+}
+
+/*!
+ * コマンド：カーソル位置または選択エリアを削除（改行）
+ *
+ * 選択なし、キャレット位置に改行コード
+ */
+TEST_F(EditWndTest, Command_DELETE002)
+{
+	ResetText(L"abc\r\ndef", CLogicPoint(3, 0));
+
+	ExecEditorCommand(F_DELETE);
+
+	EXPECT_THAT(GetAllText(), StrEq(L"abcdef"));
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(3, 0));
+}
+
+/*!
+ * コマンド：カーソル位置または選択エリアを削除（選択範囲を削除）
+ *
+ * 選択あり、通常選択
+ */
+TEST_F(EditWndTest, Command_DELETE003)
+{
+	ResetText(L"abc\r\ndef", CLogicPoint(3, 0));
+
+	CLayoutPoint ptSelectFrom;
+	GetLayoutMgr().LogicToLayout(
+		CLogicPoint(1, 0),
+		&ptSelectFrom
+	);
+	GetSelectionInfo().SetSelectArea( CLayoutRange(ptSelectFrom, GetCaret().GetCaretLayoutPos()) );	// 2009.07.25 ryoji
+
+	ExecEditorCommand(F_DELETE);
+
+	EXPECT_THAT(GetAllText(), StrEq(L"a\r\ndef"));
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(1, 0));
+}
+
+/*!
+ * コマンド：カーソル位置または選択エリアを削除（選択範囲を削除）
+ *
+ * 選択あり、矩形選択1
+ */
+TEST_F(EditWndTest, Command_DELETE004)
+{
+	ResetText(L"abc\r\ndef", CLogicPoint(2, 1));
+
+	ExecEditorCommand(F_BEGIN_BOX);
+	ExecEditorCommand(F_LEFT_BOX);
+	ExecEditorCommand(F_UP_BOX);
+
+	ExecEditorCommand(F_DELETE);
+
+	EXPECT_THAT(GetAllText(), StrEq(L"ac\r\ndf"));
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(1, 0));
+}
+
+/*!
+ * コマンド：カーソル位置または選択エリアを削除（選択範囲を削除、インデントしない）
+ *
+ * 選択あり、矩形選択2
+ */
+TEST_F(EditWndTest, Command_DELETE005)
+{
+	ResetText(L"abc\r\n\r\ndef", CLogicPoint(2, 2));
+
+	ExecEditorCommand(F_BEGIN_BOX);
+	ExecEditorCommand(F_LEFT_BOX);
+	ExecEditorCommand(F_UP2_BOX);
+
+	ExecEditorCommand(F_DELETE);
+
+	EXPECT_THAT(GetAllText(), StrEq(L"ac\r\n\r\ndf"));
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(1, 0));
+}
+
+/*!
  * コマンド：カーソル下移動
+ *
+ * 下方向に行がある、キャレット位置の桁が同じ位置に移動する
  */
 TEST_F(EditWndTest, Command_DOWN001)
 {
 	ResetText(L"abc def\nghi\njkl\n", CLogicPoint(1, 0));
 	ExecEditorCommand(F_DOWN);
 	EXPECT_THAT(GetCaretPos(), CLogicPoint(1, 1));
+}
+
+/*!
+ * コマンド：カーソル下移動
+ *
+ * 下方向に行がある、キャレット位置の桁がなくて最終桁に移動する
+ */
+TEST_F(EditWndTest, Command_DOWN002)
+{
+	ResetText(L"abc\rde\nfgh", CLogicPoint(3, 0));
+	ExecEditorCommand(F_DOWN);
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(2, 1));
+}
+
+/*!
+ * コマンド：カーソル下移動
+ *
+ * 下方向に行がある、キャレット位置の桁が復元される
+ */
+TEST_F(EditWndTest, Command_DOWN003)
+{
+	ResetText(L"abc\rde\nfgh", CLogicPoint(3, 0));
+	ExecEditorCommand(F_DOWN);
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(2, 1));
+	ExecEditorCommand(F_DOWN);
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(3, 2));
+}
+
+/*!
+ * コマンド：カーソル下移動
+ *
+ * 下方向に行がない
+ */
+TEST_F(EditWndTest, Command_DOWN101)
+{
+	ResetText(L"abc", CLogicPoint(3, 0));
+	ExecEditorCommand(F_DOWN);
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(3, 0));
 }
 
 /*!
@@ -2769,6 +3137,55 @@ TEST_F(EditWndTest, Command_HalfPageUp001)
 	ResetText(std::wstring(200, L'\n'), CLogicPoint(0, 100));
 	ExecEditorCommand(F_HalfPageUp);
 	EXPECT_THAT(GetCaretPos().x, Eq(0));
+}
+
+/*!
+ * コマンド：2バイト文字入力（通常文字）
+ */
+TEST_F(EditWndTest, Command_IME_CHAR001)
+{
+	auto& view = pcEditWnd->GetActiveView();
+
+	// WM_IME_CHARは上書きモードのみ
+	ASSERT_THAT(view.IsInsMode(), IsTrue());
+
+	ExecEditorCommand(F_CHGMOD_INS);
+	ASSERT_THAT(view.IsInsMode(), IsFalse());
+
+	ResetText(L"abc", CLogicPoint(1, 0));
+
+	const auto hWndView = view.GetHwnd();
+	view.DispatchEvent(hWndView, WM_IME_CHAR, L'あ', 0L);
+
+	EXPECT_THAT(GetAllText(), StrEq(L"aあc"));
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(2, 0));
+
+	ExecEditorCommand(F_CHGMOD_INS);
+}
+
+/*!
+ * コマンド：2バイト文字入力（選択範囲を置換）
+ */
+TEST_F(EditWndTest, Command_IME_CHAR002)
+{
+	auto& view = pcEditWnd->GetActiveView();
+
+	// WM_IME_CHARは上書きモードのみ
+	ASSERT_THAT(view.IsInsMode(), IsTrue());
+
+	ExecEditorCommand(F_CHGMOD_INS);
+	ASSERT_THAT(view.IsInsMode(), IsFalse());
+
+	ResetText(L"abc", CLogicPoint(0, 0));
+	ExecEditorCommand(F_RIGHT_SEL);
+	ExecEditorCommand(F_RIGHT_SEL);
+
+	const auto hWndView = view.GetHwnd();
+	view.DispatchEvent(hWndView, WM_IME_CHAR, L'あ', 0L);
+
+	EXPECT_THAT(GetAllText(), StrEq(L"あ"));	// L"あc" が本来の想定値
+
+	ExecEditorCommand(F_CHGMOD_INS);
 }
 
 /*!
@@ -2902,12 +3319,38 @@ TEST_F(EditWndTest, Command_JUMPHIST_SET001)
 
 /*!
  * コマンド：カーソル左移動
+ *
+ * キャレット位置の左に通常文字
  */
 TEST_F(EditWndTest, Command_LEFT001)
 {
 	ResetText(L"abc def\n", CLogicPoint(2, 0));
 	ExecEditorCommand(F_LEFT);
 	EXPECT_THAT(GetCaretPos(), CLogicPoint(1, 0));
+}
+
+/*!
+ * コマンド：カーソル左移動
+ *
+ * キャレット位置の左に改行コード
+ */
+TEST_F(EditWndTest, Command_LEFT002)
+{
+	ResetText(L"abc\r\ndef", CLogicPoint(0, 1));
+	ExecEditorCommand(F_LEFT);
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(3, 0));
+}
+
+/*!
+ * コマンド：カーソル左移動
+ *
+ * 左に移動できなければ、キャレット位置は変わらない
+ */
+TEST_F(EditWndTest, Command_LEFT101)
+{
+	ResetText(L"abc def\n", CLogicPoint(0, 0));
+	ExecEditorCommand(F_LEFT);
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(0, 0));
 }
 
 /*!
@@ -2966,10 +3409,16 @@ TEST_F(EditWndTest, Command_LTRIM001)
  */
 TEST_F(EditWndTest, Command_MERGE001)
 {
+	User32::setInstance<MockUser32>();
+	auto pUser32 = (MockUser32*)User32::getInstance();
+	EXPECT_CALL(*pUser32, MessageBoxExW(_, StrEq(L"1行をマージしました。"), _, _, _)).WillOnce(Return(MB_OK));
+
 	ResetText(L"a\na\nb\n");
 	ExecEditorCommand(F_SELECTALL);
 	ExecEditorCommand(F_MERGE);
 	EXPECT_THAT(GetAllText(), StrEq(L"a\nb\n"));
+
+	User32::resetInstance();
 }
 
 /*!
@@ -3478,12 +3927,38 @@ TEST_F(EditWndTest, DISABLED_Command_RECONVERT001)
 
 /*!
  * コマンド：カーソル右移動
+ *
+ * キャレット位置の右に通常文字
  */
 TEST_F(EditWndTest, Command_RIGHT001)
 {
 	ResetText(L"abc def\n", CLogicPoint(2, 0));
 	ExecEditorCommand(F_RIGHT);
 	EXPECT_THAT(GetCaretPos(), CLogicPoint(3, 0));
+}
+
+/*!
+ * コマンド：カーソル右移動
+ *
+ * キャレット位置の右に改行コード
+ */
+TEST_F(EditWndTest, Command_RIGHT002)
+{
+	ResetText(L"abc\r\ndef", CLogicPoint(3, 0));
+	ExecEditorCommand(F_RIGHT);
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(0, 1));
+}
+
+/*!
+ * コマンド：カーソル右移動
+ *
+ * 右に移動できなければ、キャレット移動しない
+ */
+TEST_F(EditWndTest, Command_RIGHT101)
+{
+	ResetText(L"abc def\n", CLogicPoint(0, 1));
+	ExecEditorCommand(F_RIGHT);
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(0, 1));
 }
 
 /*!
@@ -3606,12 +4081,52 @@ TEST_F(EditWndTest, Command_UNINDENT_TAB001)
 
 /*!
  * コマンド：カーソル上移動
+ *
+ * 上方向に桁がある、キャレット位置の桁が同じ位置に移動する
  */
 TEST_F(EditWndTest, Command_UP001)
 {
 	ResetText(L"abc def\nghi\njkl\n", CLogicPoint(1, 1));
 	ExecEditorCommand(F_UP);
 	EXPECT_THAT(GetCaretPos(), CLogicPoint(1, 0));
+}
+
+/*!
+ * コマンド：カーソル上移動
+ *
+ * 上方向に行がある、キャレット位置の桁がなくて最終桁に移動する
+ */
+TEST_F(EditWndTest, Command_UP002)
+{
+	ResetText(L"ab\rcde\nfgh", CLogicPoint(3, 1));
+	ExecEditorCommand(F_UP);
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(2, 0));
+}
+
+/*!
+ * コマンド：カーソル上移動
+ *
+ * 上方向に行がある、キャレット位置の桁が復元される
+ */
+TEST_F(EditWndTest, Command_UP003)
+{
+	ResetText(L"abc\rde\nfgh", CLogicPoint(3, 2));
+	ExecEditorCommand(F_UP);
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(2, 1));
+	ExecEditorCommand(F_UP);
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(3, 0));
+}
+
+/*!
+ * コマンド：カーソル上移動
+ *
+ * 上方向に行がない
+ */
+TEST_F(EditWndTest, Command_UP101)
+{
+	ResetText(L"abc", CLogicPoint(3, 0));
+	ExecEditorCommand(F_UP);
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(3, 0));
 }
 
 /*!
@@ -3622,6 +4137,30 @@ TEST_F(EditWndTest, Command_UP2001)
 	ResetText(L"abc def\nghi\njkl\n", CLogicPoint(1, 2));
 	ExecEditorCommand(F_UP2);
 	EXPECT_THAT(GetCaretPos(), CLogicPoint(1, 0));
+}
+
+/*!
+ * コマンド：uudecodeして保存
+ */
+TEST_F(EditWndTest, Command_UUDECODE001)
+{
+	const auto& path = dummyPath;
+	MockCDlgOpenFile::gm_Files.emplace_back(path.native());
+
+	ResetText(L"begin 666 test\r\n&<V%K=7)A\r\n \r\nend\r\n");
+
+	ExecEditorCommand(F_SELECTALL);
+
+	ExecEditorCommand(F_UUDECODE);
+
+	EXPECT_TRUE(fexist(dummyPath));
+
+	auto input = std::ifstream{ dummyPath, std::ios::binary };
+	const auto actual = std::string{
+		std::istreambuf_iterator<char>{ input },
+		std::istreambuf_iterator<char>{}
+	};
+	EXPECT_THAT(actual, StrEq("sakura"));
 }
 
 /*!
@@ -3708,6 +4247,7 @@ TEST_F(EditWndTest, Command_WCHAR004)
 	EXPECT_THAT(GetAllText(), StrEq(L"Xbc"));
 
 	ExecEditorCommand(F_CHGMOD_INS);
+	ASSERT_THAT(view.IsInsMode(), IsTrue());
 }
 
 /*!
@@ -3729,6 +4269,48 @@ TEST_F(EditWndTest, Command_WCHAR005)
 	EXPECT_THAT(text.find(L' '), Eq(std::wstring::npos));
 
 	pTypeData->m_bRTrimPrevLine = bOld;
+}
+
+/*!
+ * コマンド：文字入力（矩形選択中は複数行出力する）
+ *
+ * 選択あり、矩形選択1
+ */
+TEST_F(EditWndTest, Command_WCHAR006)
+{
+	ResetText(L"abc\r\ndef", CLogicPoint(2, 1));
+
+	ExecEditorCommand(F_BEGIN_BOX);
+	ExecEditorCommand(F_LEFT_BOX);
+	ExecEditorCommand(F_UP_BOX);
+
+	auto& view = pcEditWnd->GetActiveView();
+	const auto hWndView = view.GetHwnd();
+	FORWARD_WM_CHAR(hWndView, L'あ', 0, view.DispatchEvent);
+
+	EXPECT_THAT(GetAllText(), StrEq(L"aあbc\r\ndあef"));
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(2, 0));
+}
+
+/*!
+ * コマンド：文字入力（矩形選択中はインデントする）
+ *
+ * 選択あり、矩形選択2
+ */
+TEST_F(EditWndTest, Command_WCHAR007)
+{
+	ResetText(L"abc\r\n\r\ndef", CLogicPoint(2, 2));
+
+	ExecEditorCommand(F_BEGIN_BOX);
+	ExecEditorCommand(F_LEFT_BOX);
+	ExecEditorCommand(F_UP2_BOX);
+
+	auto& view = pcEditWnd->GetActiveView();
+	const auto hWndView = view.GetHwnd();
+	FORWARD_WM_CHAR(hWndView, L'あ', 0, view.DispatchEvent);
+
+	EXPECT_THAT(GetAllText(), StrEq(L"aあbc\r\n あ\r\ndあef"));
+	EXPECT_THAT(GetCaretPos(), CLogicPoint(2, 0));
 }
 
 /*!
@@ -3914,7 +4496,7 @@ auto SetUpIfObj(LPDISPATCH disp)
 {
 	auto EditView = &GetEditWnd().GetActiveView();
 
-	auto Engine = std::make_unique<CWSHClient>(L"Js", MacroError, EditView);
+	auto Engine = std::make_unique<CWSHClient>(L"JScript", MacroError, EditView);
 
 	//インターフェースオブジェクトの登録
 	auto obj = reinterpret_cast<CWSHIfObj*>(disp);
@@ -4013,6 +4595,120 @@ TEST_F(EditWndTest, CSmartIndentIfObj001)
 	EXPECT_HRESULT_EQ(disp->Invoke(0, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &params, &result, nullptr, nullptr), S_OK);
 }
 
+/*!
+ * 機能が利用可能ではない場合、しれっと非ゼロを返す仕様のテスト
+ */
+TEST_F(EditWndTest, CViewCommander_HandleCommand101)
+{
+	const auto bFontIs_FIXED_PITCH_Old = GetDllShareData().m_Common.m_sView.m_bFontIs_FIXED_PITCH;
+
+	GetDllShareData().m_Common.m_sView.m_bFontIs_FIXED_PITCH = false;
+
+	std::wstring_view text{ L"multi-line\r\ntext" };
+	EXPECT_TRUE(GetActiveView().GetCommander().HandleCommand(F_INSBOXTEXT, true, LPARAM(text.data()), LPARAM(text.length()), 0L, 0L));
+
+	GetDllShareData().m_Common.m_sView.m_bFontIs_FIXED_PITCH = bFontIs_FIXED_PITCH_Old;
+}
+
+/*!
+ * 印刷プレビュー中は印刷プレビュー以外のコマンドは無効とする機能
+ */
+TEST_F(EditWndTest, CViewCommander_IsCommandUnavailable001)
+{
+	// 印刷プレビュー中にする
+	pcEditWnd->m_pPrintPreview = std::make_unique<CPrintPreview>(GetEditWndPtr());
+
+	EXPECT_TRUE(GetActiveView().GetCommander().IsCommandUnavailable(F_0));
+	EXPECT_FALSE(GetActiveView().GetCommander().IsCommandUnavailable(F_PRINT_PREVIEW));
+
+	// 印刷プレビューの後始末
+	pcEditWnd->m_pPrintPreview = nullptr;
+
+	EXPECT_FALSE(GetActiveView().GetCommander().IsCommandUnavailable(F_0));
+	EXPECT_FALSE(GetActiveView().GetCommander().IsCommandUnavailable(F_PRINT_PREVIEW));
+}
+
+/*!
+ * マウスによる範囲選択中は無効とする機能
+ */
+TEST_F(EditWndTest, CViewCommander_IsCommandUnavailable002)
+{
+	// 謎の選択開始で範囲選択中にする
+	GetSelectionInfo().SelectBeginNazo();
+
+	EXPECT_TRUE(GetActiveView().GetCommander().IsCommandUnavailable(F_ADDTAIL_W));
+	EXPECT_TRUE(GetActiveView().GetCommander().IsCommandUnavailable(F_CUT));
+	EXPECT_TRUE(GetActiveView().GetCommander().IsCommandUnavailable(F_DELETE_BACK));
+	EXPECT_TRUE(GetActiveView().GetCommander().IsCommandUnavailable(F_DELETE));
+	EXPECT_TRUE(GetActiveView().GetCommander().IsCommandUnavailable(F_IME_CHAR));
+	EXPECT_TRUE(GetActiveView().GetCommander().IsCommandUnavailable(F_INSBOXTEXT));
+	EXPECT_TRUE(GetActiveView().GetCommander().IsCommandUnavailable(F_INSTEXT_W));
+	EXPECT_TRUE(GetActiveView().GetCommander().IsCommandUnavailable(F_PASTE));
+	EXPECT_TRUE(GetActiveView().GetCommander().IsCommandUnavailable(F_PASTEBOX));
+	EXPECT_TRUE(GetActiveView().GetCommander().IsCommandUnavailable(F_REDO));
+	EXPECT_TRUE(GetActiveView().GetCommander().IsCommandUnavailable(F_UNDO));
+	EXPECT_TRUE(GetActiveView().GetCommander().IsCommandUnavailable(F_WCHAR));
+
+	// 範囲選択中の後始末
+	GetSelectionInfo().SelectEnd();
+
+	EXPECT_FALSE(GetActiveView().GetCommander().IsCommandUnavailable(F_ADDTAIL_W));
+	EXPECT_FALSE(GetActiveView().GetCommander().IsCommandUnavailable(F_CUT));
+	EXPECT_FALSE(GetActiveView().GetCommander().IsCommandUnavailable(F_DELETE_BACK));
+	EXPECT_FALSE(GetActiveView().GetCommander().IsCommandUnavailable(F_DELETE));
+	EXPECT_FALSE(GetActiveView().GetCommander().IsCommandUnavailable(F_IME_CHAR));
+	EXPECT_FALSE(GetActiveView().GetCommander().IsCommandUnavailable(F_INSBOXTEXT));
+	EXPECT_FALSE(GetActiveView().GetCommander().IsCommandUnavailable(F_INSTEXT_W));
+	EXPECT_FALSE(GetActiveView().GetCommander().IsCommandUnavailable(F_PASTE));
+	EXPECT_FALSE(GetActiveView().GetCommander().IsCommandUnavailable(F_PASTEBOX));
+	EXPECT_FALSE(GetActiveView().GetCommander().IsCommandUnavailable(F_REDO));
+	EXPECT_FALSE(GetActiveView().GetCommander().IsCommandUnavailable(F_UNDO));
+	EXPECT_FALSE(GetActiveView().GetCommander().IsCommandUnavailable(F_WCHAR));
+}
+
+/*!
+ * 操作対象テキストを選択しないと無効とする機能
+ */
+TEST_F(EditWndTest, CViewCommander_IsCommandUnavailable003)
+{
+	ResetText(L"test");
+
+	// 選択ありにする
+	ExecEditorCommand(F_SELECTALL);
+
+	EXPECT_FALSE(GetActiveView().GetCommander().IsCommandUnavailable(F_BASE64DECODE));
+	EXPECT_FALSE(GetActiveView().GetCommander().IsCommandUnavailable(F_UUDECODE));
+
+	// 選択を解除する
+	GetSelectionInfo().DisableSelectArea(false);
+
+	EXPECT_TRUE(GetActiveView().GetCommander().IsCommandUnavailable(F_BASE64DECODE));
+	EXPECT_TRUE(GetActiveView().GetCommander().IsCommandUnavailable(F_UUDECODE));
+}
+
+/*!
+ * 対象外機能
+ */
+TEST_F(EditWndTest, CViewCommander_IsCommandUnavailable101)
+{
+	EXPECT_FALSE(GetActiveView().GetCommander().IsCommandUnavailable(F_0));
+}
+
+TEST_F(EditWndTest, CWSHClient101)
+{
+	User32::setInstance<MockUser32>();
+	auto pUser32 = (MockUser32*)User32::getInstance();
+	EXPECT_CALL(*pUser32, MessageBoxExW(_, StrEq(LS(STR_ERR_CWSH01)), _, _, _)).WillOnce(Return(MB_OK));
+
+	auto EditView = &GetEditWnd().GetActiveView();
+
+	auto Engine = std::make_unique<CWSHClient>(L"js", MacroError, EditView);
+
+	Engine = nullptr;
+
+	User32::resetInstance();
+}
+
 TEST_F(EditWndTest, CEditView_SendDropFiles001)
 {
 	EXPECT_HRESULT_EQ(pcEditWnd->GetActiveView().SendDropFiles(nullptr), E_INVALIDARG);
@@ -4103,6 +4799,8 @@ TEST_F(EditWndTest, DragText101)
 
 /*!
  * IDropTarget実装のテスト。
+ *
+ * CEditViewのIDropTarget実装をチェックする。
  */
 TEST_F(EditWndTest, DropTarget001)
 {
@@ -4180,6 +4878,9 @@ TEST_F(EditWndTest, DropTarget001)
 
 /*!
  * IDropTarget実装のテスト。
+ *
+ * CEditWndのIDropTarget実装をチェックする。
+ * 編集ウィンドウへのドロップは、最終的にCEditViewへのファイルドロップとして処理される。
  */
 TEST_F(EditWndTest, DropTarget002)
 {
@@ -4241,6 +4942,9 @@ TEST_F(EditWndTest, DropTarget002)
 
 /*!
  * IDropTarget実装のテスト。
+ *
+ * CEditViewへのファイルドロップをチェックする。
+ * 「ファイルを開く」
  */
 TEST_F(EditWndTest, DropTarget003)
 {
@@ -4271,6 +4975,9 @@ TEST_F(EditWndTest, DropTarget003)
 
 /*!
  * IDropTarget実装のテスト。
+ *
+ * CEditViewへのファイルドロップをチェックする。
+ * 「パス名を貼り付ける」
  */
 TEST_F(EditWndTest, DropTarget004)
 {
@@ -4307,6 +5014,9 @@ TEST_F(EditWndTest, DropTarget004)
 
 /*!
  * IDropTarget実装のテスト。
+ *
+ * CEditViewへのファイルドロップをチェックする。
+ * 「ファイル名を貼り付ける」
  */
 TEST_F(EditWndTest, DropTarget005)
 {
@@ -4337,6 +5047,180 @@ TEST_F(EditWndTest, DropTarget005)
 	EXPECT_HRESULT_EQ(target->Drop(hDrop, dwKeyState, pt, &dwEffect), S_OK);
 
 	EXPECT_THAT(GetAllText(), StrEq(std::format(L"ファイルドロップのテスト\n{:s}", targetPath.filename().c_str())));
+}
+
+/*!
+ * IDropTarget実装のテスト。
+ *
+ * CEditViewのテキストドロップをチェックする。
+ * 通常選択、後方へムーブ
+ */
+TEST_F(EditWndTest, DropTarget006)
+{
+	const auto target = CDropTarget::make_instance<CDropTarget>(&pcEditWnd->GetActiveView());
+
+	const auto data = CDataObject::make_instance(L"テスト\n", false);
+
+	ResetText(L"ドラッグ＆ドロップのテスト\n\r\n", CLogicPoint(0, 1));
+
+	CLayoutPoint ptSelectTo;
+	GetLayoutMgr().LogicToLayout(
+		CLogicPoint(10, 0),
+		&ptSelectTo
+	);
+	GetActiveView().MoveCursorSelecting(ptSelectTo, true);
+
+	DWORD dwKeyState = 0;
+	POINTL pt{};
+	DWORD dwEffect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+
+	pcEditWnd->SetDragSourceView(&pcEditWnd->GetActiveView());
+
+	//DragEnter～DragOverを実行させる
+	EXPECT_HRESULT_EQ(target->DragEnter(data, dwKeyState, pt, &dwEffect), S_OK);
+
+	GetCaret().SetCaretLayoutPos(CLayoutPoint(0, 0));
+
+	// ドロップする
+	EXPECT_HRESULT_EQ(target->Drop(data, dwKeyState, pt, &dwEffect), S_OK);
+
+	pcEditWnd->SetDragSourceView(nullptr);
+
+	EXPECT_THAT(GetAllText(), StrEq(L"テスト\nドラッグ＆ドロップの\r\n"));
+
+	EXPECT_THAT(GetCaret().GetCaretLogicPos().y, Eq(CLogicInt(1)));	//最終行
+	EXPECT_THAT(GetCaret().GetCaretLogicPos().x, Eq(CLogicInt(0)));	//最終桁
+}
+
+/*!
+ * IDropTarget実装のテスト。
+ *
+ * CEditViewのテキストドロップをチェックする。
+ * 通常選択、前方へムーブ
+ */
+TEST_F(EditWndTest, DropTarget007)
+{
+	const auto target = CDropTarget::make_instance<CDropTarget>(&pcEditWnd->GetActiveView());
+
+	const auto data = CDataObject::make_instance(L"テスト\n", false);
+
+	ResetText(L"ドラッグ＆ドロップのテスト\n\r\n", CLogicPoint(0, 1));
+
+	CLayoutPoint ptSelectTo;
+	GetLayoutMgr().LogicToLayout(
+		CLogicPoint(10, 0),
+		&ptSelectTo
+	);
+	GetActiveView().MoveCursorSelecting(ptSelectTo, true);
+
+	DWORD dwKeyState = 0;
+	POINTL pt{};
+	DWORD dwEffect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+
+	pcEditWnd->SetDragSourceView(&pcEditWnd->GetActiveView());
+
+	//DragEnter～DragOverを実行させる
+	EXPECT_HRESULT_EQ(target->DragEnter(data, dwKeyState, pt, &dwEffect), S_OK);
+
+	GetCaret().SetCaretLayoutPos(CLayoutPoint(0, 2));
+
+	// ドロップする
+	EXPECT_HRESULT_EQ(target->Drop(data, dwKeyState, pt, &dwEffect), S_OK);
+
+	pcEditWnd->SetDragSourceView(nullptr);
+
+	EXPECT_THAT(GetAllText(), StrEq(L"ドラッグ＆ドロップの\r\nテスト\n"));
+
+	EXPECT_THAT(GetCaret().GetCaretLogicPos().y, Eq(CLogicInt(2)));	//最終行
+	EXPECT_THAT(GetCaret().GetCaretLogicPos().x, Eq(CLogicInt(0)));	//最終桁
+}
+
+/*!
+ * IDropTarget実装のテスト。
+ *
+ * CEditViewのテキストドロップをチェックする。
+ * 矩形選択、後方へムーブ
+ */
+TEST_F(EditWndTest, DropTarget008)
+{
+	const auto target = CDropTarget::make_instance<CDropTarget>(&pcEditWnd->GetActiveView());
+
+	const auto data = CDataObject::make_instance(L"ッグ＆\r\nップの\r\nト", true);
+
+	ResetText(L"ドラッグ＆\rドロップの\nテスト\r\n", CLogicPoint(2, 0));
+
+	ExecEditorCommand(F_BEGIN_BOX);
+	ExecEditorCommand(F_RIGHT_BOX);
+	ExecEditorCommand(F_RIGHT_BOX);
+	ExecEditorCommand(F_RIGHT_BOX);
+	ExecEditorCommand(F_DOWN_BOX);
+	ExecEditorCommand(F_DOWN_BOX);
+
+	DWORD dwKeyState = 0;
+	POINTL pt{};
+	DWORD dwEffect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+
+	pcEditWnd->SetDragSourceView(&pcEditWnd->GetActiveView());
+
+	//DragEnter～DragOverを実行させる
+	EXPECT_HRESULT_EQ(target->DragEnter(data, dwKeyState, pt, &dwEffect), S_OK);
+
+	GetCaret().SetCaretLayoutPos(CLayoutPoint(0, 0));
+
+	// ドロップする
+	dwEffect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+	EXPECT_HRESULT_EQ(target->Drop(data, dwKeyState, pt, &dwEffect), S_OK);
+
+	pcEditWnd->SetDragSourceView(nullptr);
+
+	EXPECT_THAT(GetAllText(), StrEq(L"ッグ＆ドラ\rップのドロ\nトテス\r\n"));
+
+	EXPECT_THAT(GetCaret().GetCaretLogicPos().y, Eq(CLogicInt(0)));	//最終行
+	EXPECT_THAT(GetCaret().GetCaretLogicPos().x, Eq(CLogicInt(0)));	//最終桁
+}
+
+/*!
+ * IDropTarget実装のテスト。
+ *
+ * CEditViewのテキストドロップをチェックする。
+ * 矩形選択、前方へムーブ
+ */
+TEST_F(EditWndTest, DropTarget009)
+{
+	const auto target = CDropTarget::make_instance<CDropTarget>(&pcEditWnd->GetActiveView());
+
+	const auto data = CDataObject::make_instance(L"ッグ＆\r\nップの\r\nト", true);
+
+	ResetText(L"ドラッグ＆\rドロップの\nテスト\r\n", CLogicPoint(2, 0));
+
+	ExecEditorCommand(F_BEGIN_BOX);
+	ExecEditorCommand(F_RIGHT_BOX);
+	ExecEditorCommand(F_RIGHT_BOX);
+	ExecEditorCommand(F_RIGHT_BOX);
+	ExecEditorCommand(F_DOWN_BOX);
+	ExecEditorCommand(F_DOWN_BOX);
+
+	DWORD dwKeyState = 0;
+	POINTL pt{};
+	DWORD dwEffect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+
+	pcEditWnd->SetDragSourceView(&pcEditWnd->GetActiveView());
+
+	//DragEnter～DragOverを実行させる
+	EXPECT_HRESULT_EQ(target->DragEnter(data, dwKeyState, pt, &dwEffect), S_OK);
+
+	GetCaret().SetCaretLayoutPos(CLayoutPoint(0, 3));
+
+	// ドロップする
+	dwEffect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+	EXPECT_HRESULT_EQ(target->Drop(data, dwKeyState, pt, &dwEffect), S_OK);
+
+	pcEditWnd->SetDragSourceView(nullptr);
+
+	EXPECT_THAT(GetAllText(), StrEq(L"ドラ\rドロ\nテス\r\nッグ＆\r\nップの\r\nト\r\n"));
+
+	EXPECT_THAT(GetCaret().GetCaretLogicPos().y, Eq(CLogicInt(3)));	//最終行
+	EXPECT_THAT(GetCaret().GetCaretLogicPos().x, Eq(CLogicInt(0)));	//最終桁
 }
 
 /*!
