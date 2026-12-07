@@ -4256,9 +4256,9 @@ TEST_F(EditWndTest, Command_WCHAR004)
 TEST_F(EditWndTest, Command_WCHAR005)
 {
 	auto& view = pcEditWnd->GetActiveView();
-	auto* pTypeData = const_cast<STypeConfig*>(view.m_pTypeData);
-	const auto bOld = pTypeData->m_bRTrimPrevLine;
-	pTypeData->m_bRTrimPrevLine = true;
+	auto& typeData = GetDocument()->m_cDocType.GetDocumentAttributeWrite();
+	const auto bOld = typeData.m_bRTrimPrevLine;
+	typeData.m_bRTrimPrevLine = true;
 
 	ResetText(L"abc  ", CLogicPoint(5, 0));
 	const auto hWndView = view.GetHwnd();
@@ -4268,7 +4268,7 @@ TEST_F(EditWndTest, Command_WCHAR005)
 	EXPECT_THAT(text.starts_with(L"abc"), IsTrue());
 	EXPECT_THAT(text.find(L' '), Eq(std::wstring::npos));
 
-	pTypeData->m_bRTrimPrevLine = bOld;
+	typeData.m_bRTrimPrevLine = bOld;
 }
 
 /*!
@@ -4311,6 +4311,26 @@ TEST_F(EditWndTest, Command_WCHAR007)
 
 	EXPECT_THAT(GetAllText(), StrEq(L"aあbc\r\n あ\r\ndあef"));
 	EXPECT_THAT(GetCaretPos(), CLogicPoint(2, 0));
+}
+
+/*!
+ * コマンド：文字入力（C/C++スマートインデント処理）
+ */
+TEST_F(EditWndTest, Command_WCHAR008)
+{
+	auto& view = pcEditWnd->GetActiveView();
+	auto& typeData = GetDocument()->m_cDocType.GetDocumentAttributeWrite();
+	const auto eSmartIndent_Old = typeData.m_eSmartIndent;
+	typeData.m_eSmartIndent = SMARTINDENT_CPP;
+
+	ResetText(L"if (false) return 0;", CLogicPoint(10, 0));
+	const auto hWndView = view.GetHwnd();
+	FORWARD_WM_CHAR(hWndView, L'\r', 0, view.DispatchEvent);
+
+	const auto text = GetAllText();
+	EXPECT_THAT(GetAllText(), StrEq(L"if (false)\r\n return 0;"));	//TODO: 確認内容が妥当か検証する
+
+	typeData.m_eSmartIndent = eSmartIndent_Old;
 }
 
 /*!
@@ -7371,6 +7391,46 @@ TEST_F(EditWndTest, ShowHokanMgr001)
 	auto& cHokanMgr = pcEditWnd->m_cHokanMgr;
 	const auto hWnd = pcEditWnd->GetHwnd();
 
+	std::error_code ec;
+
+	// プラグイン設定フォルダー
+	const auto pluginPath = GetIniFileName().remove_filename().append(L"plugins");
+
+	// プラグイン名
+	std::wstring_view pluginName = L"test-plugin";
+
+	std::filesystem::create_directories(pluginPath / pluginName, ec);
+
+	{
+		std::ofstream fos(pluginPath / pluginName / L"plugin.def");
+		fos << "[Plugin]" << std::endl;
+		fos << "Id=TestWshPlugin" << std::endl;
+		fos << "Name=Test WSH Plugin" << std::endl;
+		fos << "Type=wsh" << std::endl;
+		fos << "[Plug]" << std::endl;
+		fos << "ComplementGlobal=noop.js" << std::endl;
+		fos << "ComplementGlobal.Label=No-op global complement" << std::endl;
+	}
+
+	{
+		std::ofstream fos(pluginPath / pluginName / L"noop.js");
+		fos << std::endl;
+	}
+
+	auto& sPlugin = GetDllShareData().m_Common.m_sPlugin;
+	sPlugin.m_bEnablePlugin = true;
+
+	auto& pluginRec = sPlugin.m_PluginTable[0];
+	pluginRec.m_nCmdNum = 1;
+	pluginRec.m_szId = L"TestWshPlugin";
+	pluginRec.m_szName = L"test-plugin";
+
+	// ジャック初期化
+	CJackManager::getInstance();
+
+	// プラグイン読み込み
+	CPluginManager::getInstance()->LoadAllPlugin();
+
 	// 表示されたモーダルダイアログを閉じる
 	dialog::ModalDialogCloser closer(std::nullopt /* タイトルなし */, [&cHokanMgr] (HWND hWndDlg) {
 		// 処理対象でないメッセージを送信して空振りさせる
@@ -7446,6 +7506,8 @@ TEST_F(EditWndTest, ShowHokanMgr001)
 
 	// キューに溜まるメッセージを処理する
 	RunMessageLoop();
+
+	std::filesystem::remove_all(pluginPath, ec);
 }
 
 /*!
