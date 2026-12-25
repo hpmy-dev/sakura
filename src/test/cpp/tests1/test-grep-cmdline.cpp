@@ -359,6 +359,40 @@ TEST_F(GrepCommandLineTest, ExcludeFolderWithTrailingBackslash)
 	EXPECT_THAT(Contains(GetDocumentText(), L"d.txt"), IsFalse());
 }
 
+//! フォルダー部分のある除外ファイル・除外フォルダーは、サブフォルダーも検索するときに効く。どのフォルダーの下の sub でも同じ
+TEST_F(GrepCommandLineTest, ExcludeWithSubFolder)
+{
+	for (const auto name : { L"d.txt", LR"(sub\d.txt)", LR"(sub\e.txt)", LR"(sub\obj\f.txt)", LR"(obj\f.txt)", LR"(other\sub\d.txt)" }) {
+		folder.AddFile(name, "HIT\r\n");
+	}
+	EXPECT_THAT(Grep(L"HIT", LR"(*.txt;!sub\d.txt;#sub\obj)", L"XS"), Eq(3u));
+	const auto text = GetDocumentText();
+	EXPECT_THAT(LineContaining(text, LR"(sub\d.txt()"), IsEmpty());
+	EXPECT_THAT(LineContaining(text, LR"(sub\obj\f.txt()"), IsEmpty());
+	EXPECT_THAT(LineContaining(text, LR"(sub\e.txt()"), ::testing::Not(IsEmpty()));
+}
+
+//! サブフォルダーの名前の大文字・小文字がファイルの指定と違っても、同じファイルを 2 回検索しない
+TEST_F(GrepCommandLineTest, KeyWithFolderCaseSearchesOnce)
+{
+	AddBasicFiles();
+	EXPECT_THAT(Grep(L"HIT", LR"(*.txt;SUB\*.txt)", L"XS"), Eq(4u));
+}
+
+//! フォルダーを重ねて指定しても、同じファイルは 1 回だけ検索する(指定の順と、大文字・小文字によらない)
+TEST_F(GrepCommandLineTest, OverlappedFoldersSearchOnce)
+{
+	folder.AddFile(LR"(p\x.txt)", "HIT\r\n");
+	folder.AddFile(LR"(p\q\y.txt)", "HIT\r\n");
+	const auto outer = (folder.Path() / L"p").native();
+	const auto inner = (folder.Path() / LR"(P\Q)").native();
+	for (const auto& folders : { outer + L";" + inner, inner + L";" + outer, outer + L";" + outer }) {
+		ResetDocument();
+		const auto args = std::format(LR"(-GREPMODE -GKEY="HIT" -GFILE="*.txt" -GFOLDER="{}" -GOPT=XS)", folders);
+		EXPECT_THAT(RunGrep(ParseGrepCommandLine(args)), Eq(2u)) << folders;
+	}
+}
+
 //! 複数のフォルダー(; 区切り)と、; を含むフォルダー名(引用符付き)
 TEST_F(GrepCommandLineTest, MultipleFolders)
 {
@@ -470,6 +504,72 @@ TEST_F(GrepCommandLineTest, FileOpenError)
 	// 文言の「%s」から後ろ(ファイル名・理由・改行)が、共有違反で開けなかったときの行と同じ
 	const auto expected = grep::FormatFileOpenError(L"a.txt", ERROR_SHARING_VIOLATION).substr(prefix.length());
 	EXPECT_THAT(Contains(GetDocumentText(), L"\\" + expected), IsTrue());
+}
+
+/*!
+	読めなかったフォルダーは、理由を付けて結果に 1 行だけ出し、残りのフォルダーの検索を続ける
+
+	先の無いジャンクションは、フォルダーとして見つかるが、中を読めない。
+	ファイルの指定ごと(2 つ)と、サブフォルダーの列挙で失敗しても、出すのは 1 行。
+*/
+TEST_F(GrepCommandLineTest, FolderReadError)
+{
+	AddBasicFiles();
+	const Junction broken(folder.Path() / L"broken", folder.Path() / L"none");
+	ASSERT_THAT(broken.IsCreated(), IsTrue());
+
+	EXPECT_THAT(Grep(L"HIT", L"*.txt;*.none", L"XS"), Eq(4u));
+
+	const auto text = GetDocumentText();
+	const auto prefix = ResourcePrefix(STR_GREP_ERR_FOLDERREAD);
+	const auto expected = grep::FormatFolderReadError(L"broken", ERROR_PATH_NOT_FOUND).substr(prefix.length());
+	EXPECT_THAT(Contains(text, L"\\" + expected), IsTrue());
+	EXPECT_THAT(text.find(prefix), Eq(text.rfind(prefix)));	// 1 行だけ
+}
+
+//! 上のフォルダーに戻るジャンクションはたどらない(同じファイルを何度も検索しない)。先が、検索するフォルダーより上のときも同じ
+TEST_F(GrepCommandLineTest, JunctionToUpperFolderIsSkipped)
+{
+	folder.AddFile(LR"(top\a.txt)", "HIT\r\n");
+	folder.AddFile(LR"(top\sub\b.txt)", "HIT\r\n");
+	const Junction upper(folder.Path() / LR"(top\sub\upper)", folder.Path() / L"top");
+	ASSERT_THAT(upper.IsCreated(), IsTrue());
+
+	const std::vector<std::pair<std::wstring, DWORD>> cases{ { L"top", 2u }, { LR"(top\sub)", 1u } };
+	for (const auto& [name, expected] : cases) {
+		ResetDocument();
+		const auto args = std::format(LR"(-GREPMODE -GKEY="HIT" -GFILE="*.txt" -GFOLDER="{}\{}" -GOPT=XS)", folder.Path().native(), name);
+		EXPECT_THAT(RunGrep(ParseGrepCommandLine(args)), Eq(expected)) << name;
+		// 飛ばしたことは、読めなかったフォルダーとしては出さない
+		EXPECT_THAT(Contains(GetDocumentText(), ResourcePrefix(STR_GREP_ERR_FOLDERREAD)), IsFalse()) << name;
+	}
+}
+
+//! 上のフォルダーに戻らないジャンクションは、たどって検索する
+TEST_F(GrepCommandLineTest, JunctionToOtherFolderIsSearched)
+{
+	folder.AddFile(LR"(top\a.txt)", "HIT\r\n");
+	folder.AddFile(LR"(other\deep\b.txt)", "HIT\r\n");
+	const Junction link(folder.Path() / LR"(top\link)", folder.Path() / L"other");
+	ASSERT_THAT(link.IsCreated(), IsTrue());
+
+	const auto args = std::format(LR"(-GREPMODE -GKEY="HIT" -GFILE="*.txt" -GFOLDER="{}\top" -GOPT=XS)", folder.Path().native());
+	EXPECT_THAT(RunGrep(ParseGrepCommandLine(args)), Eq(2u));
+	EXPECT_THAT(LineContaining(GetDocumentText(), LR"(top\link\deep\b.txt()"), ::testing::Not(IsEmpty()));
+}
+
+//! 2 つのフォルダーが互いをジャンクションで指していても、それぞれを 1 回だけ検索する
+TEST_F(GrepCommandLineTest, MutualJunctionsSearchOnce)
+{
+	folder.AddFile(LR"(p\a.txt)", "HIT\r\n");
+	folder.AddFile(LR"(q\b.txt)", "HIT\r\n");
+	const Junction toQ(folder.Path() / LR"(p\to_q)", folder.Path() / L"q");
+	const Junction toP(folder.Path() / LR"(q\to_p)", folder.Path() / L"p");
+	ASSERT_THAT(toQ.IsCreated(), IsTrue());
+	ASSERT_THAT(toP.IsCreated(), IsTrue());
+
+	const auto args = std::format(LR"(-GREPMODE -GKEY="HIT" -GFILE="*.txt" -GFOLDER="{}\p" -GOPT=XS)", folder.Path().native());
+	EXPECT_THAT(RunGrep(ParseGrepCommandLine(args)), Eq(2u));
 }
 
 /*!
@@ -1398,6 +1498,20 @@ TEST(GrepCharSet, IsValidGrepCharSet)
 // ---------------------------------------------------------------------------
 // フォルダーの一覧(CGrepAgent の static 関数)
 // ---------------------------------------------------------------------------
+
+//! IsSameOrUpperFolder: 同じフォルダーか、その上のフォルダーなら true。名前の途中までの一致は、上のフォルダーとしない
+TEST(GrepFolderList, IsSameOrUpperFolder)
+{
+	EXPECT_THAT(grep::IsSameOrUpperFolder(LR"(\Device\V1\a)", LR"(\Device\V1\a)"), IsTrue());
+	EXPECT_THAT(grep::IsSameOrUpperFolder(LR"(\Device\V1\A)", LR"(\Device\V1\a\b)"), IsTrue());
+	EXPECT_THAT(grep::IsSameOrUpperFolder(LR"(\Device\V1\)", LR"(\Device\V1\a)"), IsTrue());	// ルート
+	EXPECT_THAT(grep::IsSameOrUpperFolder(LR"(\Device\V1\)", LR"(\Device\V1\)"), IsTrue());
+	EXPECT_THAT(grep::IsSameOrUpperFolder(LR"(\Device\V1\)", LR"(\Device\V10\a)"), IsFalse());
+	EXPECT_THAT(grep::IsSameOrUpperFolder(LR"(\Device\V1\a)", LR"(\Device\V1\ab)"), IsFalse());
+	EXPECT_THAT(grep::IsSameOrUpperFolder(LR"(\Device\V1\a\b)", LR"(\Device\V1\a)"), IsFalse());	// 下のフォルダー
+	EXPECT_THAT(grep::IsSameOrUpperFolder(L"", LR"(\Device\V1\a)"), IsFalse());	// 実際のパスを取れなかったとき
+	EXPECT_THAT(grep::IsSameOrUpperFolder(LR"(\Device\V1\a)", L""), IsFalse());
+}
 
 //! ChopYen: 末尾の \ を 1 つだけ取り除く。ルートの C:\ も C: になる
 TEST(GrepFolderList, ChopYen)

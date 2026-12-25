@@ -163,17 +163,39 @@ TEST(CGrepEnumFiles, KeyWithSubFolder)
 }
 
 /*!
-	@brief 存在しないフォルダーでは何も列挙されず、エラーにもならないこと
+	@brief 存在しないフォルダーでは何も列挙されず、列挙できなかったフォルダーとして覚えること
 */
 TEST(CGrepEnumFiles, NonexistentFolder)
 {
 	TempFolder folder;
+	const auto none = folder.Path() / L"none";
 
 	CGrepEnumFiles files;
 	auto keys = Keys({ L"*" });
 	CGrepEnumOptions options;
-	EXPECT_THAT(files.Enumerates((folder.Path() / L"none").c_str(), keys, options), Eq(0));
+	EXPECT_THAT(files.Enumerates(none.c_str(), keys, options), Eq(0));
 	EXPECT_THAT(files.GetCount(), Eq(0));
+	ASSERT_THAT(files.GetErrors().size(), Eq(1u));
+	EXPECT_THAT(files.GetErrors()[0].strFolder, StrEq(none.native()));
+	EXPECT_THAT(files.GetErrors()[0].dwError, Eq(DWORD(ERROR_PATH_NOT_FOUND)));
+
+	files.ClearItems();
+	EXPECT_THAT(files.GetErrors().size(), Eq(0u));
+}
+
+/*!
+	@brief 終わりまで列挙したとき・一致するものが無いだけのとき・キーのフォルダー部分がフォルダーでないときは、列挙できなかったことにしないこと
+*/
+TEST(CGrepEnumFiles, NoErrorWhenNothingMatches)
+{
+	TempFolder folder;
+	folder.AddFile(L"a.txt");
+
+	CGrepEnumFiles files;
+	auto keys = Keys({ L"*.txt", L"*.none", LR"(none\*)", LR"(a.txt\*)" });
+	CGrepEnumOptions options;
+	EXPECT_THAT(files.Enumerates(folder.Path().c_str(), keys, options), Eq(1));
+	EXPECT_THAT(files.GetErrors().size(), Eq(0u));
 }
 
 /*!
@@ -248,6 +270,39 @@ TEST(CGrepEnumFiles, AttributeOptions)
 		files.Enumerates(folder.Path().c_str(), keys, options);
 		EXPECT_THAT(Names(files), Eq(std::vector<std::wstring>{ L"n.txt" }));
 	}
+}
+
+/*!
+	@brief フォルダー部分の大文字・小文字や区切りだけが違うキーに一致しても、1 回だけ列挙されること
+*/
+TEST(CGrepEnumFiles, NoDuplicatesAcrossFolderSpellings)
+{
+	TempFolder folder;
+	folder.AddFile(LR"(sub\x.txt)");
+
+	CGrepEnumFiles files;
+	auto keys = Keys({ LR"(sub\*.txt)", LR"(SUB\*.txt)", L"sub/*.txt" });
+	CGrepEnumOptions options;
+	EXPECT_THAT(files.Enumerates(folder.Path().c_str(), keys, options), Eq(1));
+	EXPECT_THAT(Names(files), Eq(std::vector<std::wstring>{ LR"(sub\x.txt)" }));
+}
+
+/*!
+	@brief IsExist() は、フォルダー部分だけ大文字・小文字と区切りの違いを無視し、ファイル名は完全一致で比べること
+*/
+TEST(CGrepEnumFiles, IsExistComparesFileNameExactly)
+{
+	CGrepEnumFiles files;
+	files.AddExceptPath(LR"(C:\work\a.txt)");
+	EXPECT_THAT(files.IsExist(LR"(C:\work\a.txt)"), IsTrue());
+	EXPECT_THAT(files.IsExist(L"c:/WORK/a.txt"), IsTrue());
+	EXPECT_THAT(files.IsExist(LR"(C:\work\A.txt)"), IsFalse());
+	EXPECT_THAT(files.IsExist(LR"(C:\work\sub\..\a.txt)"), IsFalse());	// .. は取り除かない
+	EXPECT_THAT(files.IsExist(L"a.txt"), IsFalse());
+	EXPECT_THAT(files.GetCount(), Eq(0));	// 列挙した一覧には入らない
+
+	files.ClearItems();
+	EXPECT_THAT(files.IsExist(LR"(C:\work\a.txt)"), IsFalse());
 }
 
 // ---------------------------------------------------------------------------
@@ -358,6 +413,33 @@ TEST(CGrepEnumFilterFiles, ExceptQuotedNamesWithComma)
 }
 
 /*!
+	@brief フォルダー部分のある除外ファイルが、そのサブフォルダーに入ってからも効くこと
+
+	CGrepAgent::DoGrepTree() と同じく、絶対パスの除外の一覧を、フォルダーごとの列挙で使い回す。
+*/
+TEST(CGrepEnumFilterFiles, ExceptWithSubFolderAppliesInSubFolder)
+{
+	TempFolder folder;
+	folder.AddFile(L"x.bak");
+	folder.AddFile(LR"(sub\a.txt)");
+	folder.AddFile(LR"(sub\x.bak)");
+
+	CGrepEnumKeys keys;
+	ASSERT_THAT(keys.SetFileKeys(L"*;!SUB/*.bak"), Eq(0));
+	CGrepEnumFiles absExcept;
+	{
+		CGrepEnumFilterFiles files;
+		files.Enumerates(folder.Path().c_str(), keys, CGrepEnumOptions(), absExcept);
+		EXPECT_THAT(Names(files), Eq(std::vector<std::wstring>{ L"x.bak" }));
+	}
+	{
+		CGrepEnumFilterFiles files;
+		files.Enumerates((folder.Path() / L"sub").c_str(), keys, CGrepEnumOptions(), absExcept);
+		EXPECT_THAT(Names(files), Eq(std::vector<std::wstring>{ L"a.txt" }));
+	}
+}
+
+/*!
 	@brief 【現状の制限】除外ファイルは基準フォルダー直下で列挙されるので、フォルダー部分を含む検索キーで見つかったファイルには効かない
 */
 TEST(CGrepEnumFilterFiles, ExceptDoesNotApplyToKeyWithSubFolder)
@@ -405,9 +487,9 @@ TEST(CGrepEnumFilterFiles, ExceptAbsolutePath)
 	@brief 絶対パスの除外ファイルは、英大文字小文字の違うパスでも除外されること
 
 	ExceptAbsolutePath は、検索するフォルダーと除外のパスを同じ文字列から作るので、この違いを確かめられない。
-	今は除外の一覧とファイルのパスを文字列の完全一致で比べ、除外されないので DISABLED_ にしている。
+	フォルダー部分は、利用者が書いたまま除外の一覧に入るので、大文字・小文字を区別せずに比べる。
 */
-TEST(CGrepEnumFilterFiles, DISABLED_ExceptAbsolutePathIgnoresCase)
+TEST(CGrepEnumFilterFiles, ExceptAbsolutePathIgnoresCase)
 {
 	TempFolder folder;
 	folder.AddFile(L"a.txt");
@@ -498,6 +580,31 @@ TEST(CGrepEnumFilterFolders, ExceptFolder)
 }
 
 /*!
+	@brief フォルダー部分のある除外フォルダーが、そのサブフォルダーに入ってからも効くこと
+*/
+TEST(CGrepEnumFilterFolders, ExceptWithSubFolderAppliesInSubFolder)
+{
+	TempFolder folder;
+	folder.AddFolder(L"obj");
+	folder.AddFolder(LR"(sub\obj)");
+	folder.AddFolder(LR"(sub\src)");
+
+	CGrepEnumKeys keys;
+	ASSERT_THAT(keys.SetFileKeys(LR"(*;#SUB\obj)"), Eq(0));
+	CGrepEnumFolders absExcept;
+	{
+		CGrepEnumFilterFolders folders;
+		folders.Enumerates(folder.Path().c_str(), keys, CGrepEnumOptions(), absExcept);
+		EXPECT_THAT(Names(folders), Eq(std::vector<std::wstring>{ L"obj", L"sub" }));
+	}
+	{
+		CGrepEnumFilterFolders folders;
+		folders.Enumerates((folder.Path() / L"sub").c_str(), keys, CGrepEnumOptions(), absExcept);
+		EXPECT_THAT(Names(folders), Eq(std::vector<std::wstring>{ L"src" }));
+	}
+}
+
+/*!
 	@brief 絶対パスの除外フォルダーが除外されること
 
 	CGrepAgent::DoGrep() と同じく、絶対パスの除外は基準フォルダー無し(L"")で列挙してから渡す。
@@ -527,9 +634,9 @@ TEST(CGrepEnumFilterFolders, ExceptAbsolutePath)
 /*!
 	@brief 絶対パスの除外フォルダーは、英大文字小文字の違うパスでも除外されること
 
-	今は文字列の完全一致で比べ、除外されないので DISABLED_ にしている(除外ファイルと同じ)。
+	フォルダー部分は、大文字・小文字を区別せずに比べる(除外ファイルと同じ)。
 */
-TEST(CGrepEnumFilterFolders, DISABLED_ExceptAbsolutePathIgnoresCase)
+TEST(CGrepEnumFilterFolders, ExceptAbsolutePathIgnoresCase)
 {
 	TempFolder folder;
 	folder.AddFolder(L"obj");
